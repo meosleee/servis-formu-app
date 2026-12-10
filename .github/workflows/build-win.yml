@@ -1,4 +1,4 @@
-name: Windows Build
+name: Windows + Mac Build
 
 on:
   workflow_dispatch:
@@ -39,3 +39,37 @@ jobs:
         with:
           name: petsis-servis-formu-windows
           path: dist/*.exe
+
+  # Mac: release'e zip + latest-mac.yml yükler; Mac'teki uygulama bunlarla kendini
+  # günceller (bkz. macGuncelleyici.js). Windows işi release'i açtıktan SONRA çalışır,
+  # aynı anda iki iş release oluşturmaya çalışmasın diye.
+  build-mac:
+    needs: build
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build (ve tag push'ta yayınla)
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            npm run dist:mac -- --publish always
+          else
+            npm run dist:mac -- --publish never
+          fi
+        env:
+          ELECTRON_BUILDER_SKIP_REBUILD: "true"
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: petsis-servis-formu-mac
+          path: dist/*.dmg

@@ -4,6 +4,7 @@ const { autoUpdater } = require('electron-updater');
 const log = require('electron-log');
 const kimlikDeposu = require('./earsiv/kimlikDeposu');
 const earsivClient = require('./earsiv/client');
+const { macGuncellemeKur } = require('./macGuncelleyici');
 
 app.disableHardwareAcceleration();
 
@@ -40,6 +41,9 @@ function guncellemeKontroluBaslat() {
 
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  // Mac: imzasız uygulamada Squirrel.Mac çalışmadığı için indirme/kurulum
+  // macGuncelleyici.js'te kendi yolumuzla yapılıyor (bkz. o dosyanın notu).
+  if (process.platform === 'darwin') macGuncellemeKur(autoUpdater);
 
   log.info('Güncelleme kontrolü başlatıldı, mevcut sürüm:', app.getVersion());
 
@@ -52,6 +56,7 @@ function guncellemeKontroluBaslat() {
   });
 
   autoUpdater.on('update-downloaded', async (bilgi) => {
+    if (process.platform === 'darwin') return;
     log.info('Güncelleme indirildi:', bilgi.version);
     const secim = await dialog.showMessageBox({
       type: 'info',

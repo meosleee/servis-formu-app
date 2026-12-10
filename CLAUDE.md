@@ -168,6 +168,17 @@ buna bağlı), o yüzden `.content`'i print'te tamamen gizlemek güvenli.
 
 **Mac (yerel):** `npm start` ile çalıştır, `npm run dist:mac` ile dmg üret.
 
+**Mac — otomatik güncelleme (2026-12-10'dan, v1.0.8+):** Tag push'ta aynı workflow
+Windows işinden sonra `build-mac` işini (macos-14) çalıştırır; release'e Mac zip + dmg +
+`latest-mac.yml` yüklenir. Uygulama imzasız olduğu için electron-updater'ın Mac yolu
+(Squirrel.Mac) KULLANILMIYOR — imza ister, hep hata verir (Mac bu yüzden 1.0.5'te takılı
+kalmıştı). Bunun yerine `macGuncelleyici.js`: electron-updater sadece yeni sürüm kontrolü
+yapar, zip kendi kodumuzla indirilir + sha512 doğrulanır, "Şimdi kur" denirse (ya da
+"Daha sonra" deyip uygulama kapatılınca) ayrı bir kabuk betiği uygulama kapandıktan sonra
+`/Applications/...app`'i yenisiyle değiştirir. Kurulum adımları `main.log`'a
+`[mac-guncelleme]` önekiyle yazılır. Mac dosya adlarında boşluk yok
+(`mac.artifactName`) — GitHub boşlukları değiştirdiği için URL'ler tutmazdı.
+
 **Windows — normal (yayınlamadan) derleme:** yerel Mac'te derlenemez, GitHub Actions
 kullanılıyor:
 1. Değişiklikleri push et

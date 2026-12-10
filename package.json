@@ -1,6 +1,6 @@
 {
   "name": "servis-formu-app",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Petsis servis formu uygulaması",
   "author": "Batuhan",
   "main": "main.js",
@@ -20,6 +20,7 @@
     "buildDependenciesFromSource": false,
     "files": [
       "main.js",
+      "macGuncelleyici.js",
       "preload.js",
       "supabase.js",
       "index.html",
@@ -34,8 +35,12 @@
       "releaseType": "release"
     },
     "mac": {
-      "target": "dmg",
-      "category": "public.app-category.business"
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.business",
+      "artifactName": "Petsis-Servis-Formu-${version}-${arch}-mac.${ext}"
     },
     "win": {
       "target": [
