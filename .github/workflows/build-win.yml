@@ -45,7 +45,7 @@ jobs:
   # aynı anda iki iş release oluşturmaya çalışmasın diye.
   build-mac:
     needs: build
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
