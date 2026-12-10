@@ -17,6 +17,17 @@ function indirmeUrlUret(client, token, uuid, signed) {
   return `${client.baseURL}/earsiv-services/download?token=${token}&ettn=${uuid}&belgeTip=FATURA&onayDurumu=${encodeURIComponent(signed ? 'Onaylandı' : 'Onaylanmadı')}&cmd=EARSIV_PORTAL_BELGE_INDIR`;
 }
 
+// Her GİB çağrısının süresini loglar — "çok geç geliyor" şikayetinde gecikmenin
+// bizde mi GİB'de mi, hangi adımda olduğunu görmek için (2026-09-17).
+async function sure(etiket, is) {
+  const t = Date.now();
+  try {
+    return await is;
+  } finally {
+    log.info(`[earsiv] ⏱ ${etiket}: ${Date.now() - t} ms`);
+  }
+}
+
 function iki(n) { return String(n).padStart(2, '0'); }
 function tarihSaatUret() {
   const s = new Date();
@@ -51,7 +62,7 @@ async function faturaAra(client, token, tarih, vkn, biliniyorEttn) {
 
 async function findInvoiceTekrarDenemeli(client, token, tarih, vkn, biliniyorEttn, deneme = 8, bekleMs = 1500) {
   for (let i = 0; i < deneme; i++) {
-    const found = await faturaAra(client, token, tarih, vkn, biliniyorEttn);
+    const found = await sure(`taslak arama #${i + 1}`, faturaAra(client, token, tarih, vkn, biliniyorEttn));
     log.info(`[earsiv] Arama denemesi ${i + 1}: vkn=${vkn}, sonuç=${found ? `${found.ettn} (${found.belgeNumarasi})` : 'yok'}`);
     if (found) return found;
     await new Promise((r) => setTimeout(r, bekleMs));
@@ -124,7 +135,7 @@ async function oturumuKapat(formId) {
   if (o.zamanAsimi) clearTimeout(o.zamanAsimi);
   oturumlar.delete(formId);
   try {
-    await o.client.logout(o.token);
+    await sure('güvenli çıkış', o.client.logout(o.token));
   } catch (e) {
     log.warn('[earsiv] Güvenli çıkış başarısız (görmezden geliniyor):', e.message);
   }
@@ -146,9 +157,15 @@ async function faturaBaslat({ formId, vkn, unvanYerel, adresYerel, kalemler, kdv
   const client = createFaturaClient(kimlik.ortam);
   let token;
   try {
-    token = await client.getToken(kimlik.kullaniciAdi, kimlik.sifre);
+    token = await sure('giriş', client.getToken(kimlik.kullaniciAdi, kimlik.sifre));
   } catch (e) {
     log.error(`[earsiv] Giriş başarısız (${kimlik.ortam}), form ${formId}:`, e.message);
+    if (/birden fazla giriş/i.test(e.message || '')) {
+      // GİB'de kapatılamamış yarım bir oturum var (bağlantı koptuğunda veya GİB hata
+      // sayfası döndüğünde oluyor). Token elimizde olmadığı için biz kapatamıyoruz;
+      // GİB kendisi düşürene kadar beklemek tek yol, üst üste denemek süreyi uzatabilir.
+      throw new Error('GİB hesabında kapatılamamış açık bir oturum var. 20-30 dk bekleyip TEK sefer tekrar dene; tarayıcıda e-Arşiv portalı açıksa oradan "Güvenli Çıkış" yap.');
+    }
     throw e;
   }
 
@@ -164,12 +181,12 @@ async function faturaBaslat({ formId, vkn, unvanYerel, adresYerel, kalemler, kdv
     } else {
       let alici = null;
       try {
-        alici = eslestirAlici(await client.getRecipientDataByTaxIDOrTRID(token, vkn));
+        alici = eslestirAlici(await sure('VKN sorgusu', client.getRecipientDataByTaxIDOrTRID(token, vkn)));
       } catch (e) {
         log.warn('[earsiv] VKN sorgusu başarısız, yerel bilgiyle devam:', e.message);
       }
       const invoiceDetails = faturaVerisiOlustur({ vkn, unvanYerel, adresYerel, kalemler, kdvOrani, alici, not });
-      const sonuc = await client.createDraftInvoice(token, invoiceDetails);
+      const sonuc = await sure('taslak oluşturma', client.createDraftInvoice(token, invoiceDetails));
       tarih = sonuc.date;
       log.info(`[earsiv] Taslak oluşturma isteği GİB'e gönderildi (${kimlik.ortam}), tarih=${tarih}`);
       log.info('[earsiv] createDraftInvoice ham cevap: ' + JSON.stringify(sonuc));
@@ -233,7 +250,7 @@ async function smsGonder({ formId }) {
   try {
     let telefon = telefonNormalizeEt(o.telefon);
     if (!telefon) {
-      telefon = await telefonNoSorgula(o.client, o.token);
+      telefon = await sure('telefon sorgusu', telefonNoSorgula(o.client, o.token));
     }
     if (!telefon) throw new Error('GİB hesabına kayıtlı telefon numarası bulunamadı. Ayarlar\'dan elle gir.');
     log.info(`[earsiv] SMS gönderiliyor, form ${formId}, telefon uzunluğu=${telefon.length}, ettn=${o.taslak.uuid}`);
@@ -241,9 +258,9 @@ async function smsGonder({ formId }) {
     // `result.data.oid` altında dönüyor (aynı mlevent/fatura (PHP) referansıyla
     // doğrulandı) — bu yüzden operationId hep undefined kalıyordu ve imzalama adımı
     // NullPointerException veriyordu. `runCommand`'ı doğrudan çağırıp doğru alandan okuyoruz.
-    const smsSonuc = await o.client.runCommand(o.token, 'EARSIV_PORTAL_SMSSIFRE_GONDER', 'RG_SMSONAY', {
+    const smsSonuc = await sure('SMS gönderme', o.client.runCommand(o.token, 'EARSIV_PORTAL_SMSSIFRE_GONDER', 'RG_SMSONAY', {
       CEPTEL: telefon, KCEPTEL: false, TIP: '',
-    });
+    }));
     o.operationId = smsSonuc && smsSonuc.data && smsSonuc.data.oid;
     if (!o.operationId) throw new Error('GİB SMS gönderdi ama işlem numarası (OID) alınamadı: ' + JSON.stringify(smsSonuc && smsSonuc.data));
     log.info(`[earsiv] SMS gönderildi, form ${formId}, operationId=${o.operationId}`);
@@ -269,15 +286,28 @@ async function smsDogrulaVeImzala({ formId, kod }) {
   const o = oturumlar.get(formId);
   if (!o) throw new Error('Aktif bir taslak oturumu yok, "Devam et" ile yeniden başlat.');
   // Yanlış kod girilirse oturumu KAPATMIYORUZ — aynı operationId ile tekrar denenebilsin.
-  const sonuc = await o.client.runCommand(o.token, '0lhozfib5410mp', 'RG_SMSONAY', {
+  const sonuc = await sure('SMS doğrulama + imzalama', o.client.runCommand(o.token, '0lhozfib5410mp', 'RG_SMSONAY', {
     DATA: [{ belgeTuru: 'FATURA', ettn: o.taslak.uuid }],
     SIFRE: kod,
     OID: o.operationId,
     OPR: 1,
-  });
+  }));
   log.info(`[earsiv] SMS doğrulama/imzalama ham cevap, form ${formId}: ${JSON.stringify(sonuc && sonuc.data)}`);
-  if (!sonuc || !sonuc.data || sonuc.data.sonuc !== '1') {
-    throw new Error('SMS kodu doğrulanamadı veya imzalama başarısız. Kodu kontrol edip tekrar dene.');
+  const gibHatasi = sonuc && sonuc.data && sonuc.data.error;
+  // 2026-09-09: Fatura başarıyla imzalandıktan sonra (herhangi bir sebeple, örn. liste
+  // yenilenmediği için eski butona basılarak) akış tekrar çalıştırılırsa GİB
+  // {"error":"Onaylı faturalar tekrar onaylanamaz !"} döndürüyor. Bu bir HATA DEĞİL —
+  // faturanın GİB'de zaten imzalı olduğunun kanıtı. Hata olarak fırlatmak kullanıcıyı
+  // "kodum yanlış" sanıp tekrar tekrar denemeye itiyordu; başarı gibi ele alıyoruz.
+  if (gibHatasi && /tekrar onaylanamaz/i.test(gibHatasi)) {
+    log.warn(`[earsiv] Fatura GİB'de zaten imzalıymış, form ${formId}, uuid ${o.taslak.uuid} — başarı sayılıyor.`);
+  } else if (!sonuc || !sonuc.data || sonuc.data.sonuc !== '1') {
+    // GİB'in kendi mesajı ('error' veya 'msg') varsa onu göster — genel bir metinle
+    // değiştirmek gerçek sebebi (süresi geçmiş kod, zaten onaylı fatura vb.) gizliyor.
+    const detay = gibHatasi || (sonuc && sonuc.data && sonuc.data.msg);
+    throw new Error(detay
+      ? `GİB: ${detay}`
+      : 'SMS kodu doğrulanamadı veya imzalama başarısız. Kodu kontrol edip tekrar dene.');
   }
   log.info(`[earsiv] İMZALANDI: form ${formId}, uuid ${o.taslak.uuid}, ortam ${o.ortam}`); // GERİ ALINAMAZ
   const indirmeUrl = indirmeUrlUret(o.client, o.token, o.taslak.uuid, true);

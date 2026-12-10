@@ -531,10 +531,11 @@
       <p class="hint" style="text-transform:none;">
         Telefonuna gelen kodu gir. Onayladığında fatura GİB'e resmi olarak gönderilir ve GERİ ALINAMAZ.
       </p>
+      <p id="earsivSmsDurum" style="font-size:12px; text-transform:none; color:var(--warning, #e0a800);"></p>
       <p id="earsivSmsFaturaBilgi" style="font-size:12px; text-transform:none;"></p>
-      <input id="earsivSmsKod" placeholder="SMS kodu" />
+      <input id="earsivSmsKod" placeholder="SMS kodu" inputmode="numeric" autocomplete="one-time-code" />
       <div style="display:flex; gap:8px; margin-top:10px;">
-        <button class="primary" onclick="earsivSmsOnayla()">Onayla ve imzala</button>
+        <button class="primary" id="earsivSmsOnaylaBtn" onclick="earsivSmsOnayla()">Onayla ve imzala</button>
         <button onclick="earsivSmsKapat()">Vazgeç</button>
       </div>
       <p id="earsivSmsMesaj" style="color:var(--danger); font-size:11px;"></p>
@@ -585,6 +586,7 @@
 
     // Yerel yaz + kuyruğa ekle (tüm yazmalar buradan geçer)
     function kayitUpsert(tablo, kayit) {
+      if (!kayit || !kayit.id) { console.error(`[kayitUpsert] id'siz kayıt reddedildi (${tablo})`); return; }
       kayit.updated_at = new Date().toISOString();
       const kayitlar = yerelOku(tablo);
       const i = kayitlar.findIndex(k => k.id === kayit.id);
@@ -633,6 +635,15 @@
       try {
         // 1) Kuyruğu gönder (sıra önemli: firmalar önce, kalemler sonra — FK için)
         let kuyruk = kuyrukOku();
+        if (kuyruk.some(q => !q.kayit || !q.kayit.id)) {
+          console.error('[senkron] kuyruktaki id\'siz kayıt(lar) atıldı');
+          kuyruk = kuyruk.filter(q => q.kayit && q.kayit.id);
+          kuyrukYaz(kuyruk);
+          for (const t of TABLOLAR) {
+            const yerel = yerelOku(t);
+            if (yerel.some(k => !k.id)) yerelYaz(t, yerel.filter(k => k.id));
+          }
+        }
         const sira = { firmalar: 1, lokasyonlar: 2, urunler: 3, servis_formlari: 4, form_kalemleri: 5, manuel_faturalar: 6, manuel_fatura_kalemleri: 7, teklifler: 8, teklif_kalemleri: 9 };
         kuyruk.sort((a, b) => sira[a.tablo] - sira[b.tablo]);
 
@@ -659,6 +670,7 @@
         durumGuncelle(true);
         tumListeleriYenile();
       } catch (e) {
+        console.error('[senkron] başarısız:', e && (e.message || e.code || JSON.stringify(e)));
         durumGuncelle(false);
       } finally {
         senkronMesgul = false;
@@ -2006,9 +2018,41 @@
       }
     }
 
+    // 2026-09-17: Aynı forma iki ayrı fatura kesildi (GIB2026000000043 ve 044). Sebep:
+    // (a) birden fazla akış aynı anda çalışabiliyordu — GİB hesap başına TEK oturum
+    // izin verdiği için her yeni giriş öncekinin token'ını düşürüyor, yarım kalan akış
+    // da taslak üretmeye devam ediyordu; (b) geç biten bir akışın catch'i kaydı,
+    // arada imzalanmış olmasına rağmen, bayat kopyadan 'hata'ya çekiyordu → "Devam et"
+    // çıkıyor → ikinci taslak imzalanıyordu. Bu yüzden: akışlar tek tek çalışır ve
+    // durum yazımı her zaman kaydın GÜNCEL halini okur, 'imzalandi'yi asla geri almaz.
+    let earsivIslemSuruyor = false;
+    function earsivMesgulMu() {
+      if (earsivIslemSuruyor || aktifFaturaFormId) {
+        alert('Şu an başka bir e-Arşiv işlemi sürüyor. Onu bitir (veya SMS penceresini kapat), sonra tekrar dene.');
+        return true;
+      }
+      return false;
+    }
+    function earsivDurumYaz(tablo, id, alanlar) {
+      const guncel = yerelOku(tablo).find(x => x.id === id);
+      if (!guncel || guncel.earsiv_durum === 'imzalandi') return false;
+      kayitUpsert(tablo, { ...guncel, ...alanlar });
+      return true;
+    }
+
     async function earsivFaturaKesTikla(tablo, id) {
+      if (earsivMesgulMu()) return;
       const kayit = yerelOku(tablo).find(x => x.id === id);
       if (!kayit) return;
+      // 2026-09-09: Bu fatura zaten imzalıysa akışa HİÇ girmiyoruz. Ekranda bayat bir
+      // liste durursa (başka sekmedeyken yenilenmemiş olabilir) eski "Faturayı Kes"
+      // butonuna basılabiliyordu; bu da GİB'de mükerrer taslak oluşturma ve kaydın
+      // durumunu 'imzalandi'den geri düşürme riski taşıyordu.
+      if (kayit.earsiv_durum === 'imzalandi') {
+        alert('Bu fatura GİB\'e zaten kesildi, tekrar kesilemez. İndirmek için "İndir" butonunu kullan.');
+        earsivListeyiYenile(tablo);
+        return;
+      }
       const firma = yerelOku('firmalar').find(x => x.id === kayit.firma_id);
       if (!firma || !firma.vkn) { alert('Bu firmanın VKN bilgisi eksik. Önce Firmalar sekmesinden VKN gir.'); return; }
 
@@ -2033,14 +2077,51 @@
       await earsivFaturaKesGerceklestir(tablo, id);
     }
 
+    // 2026-09-17: GİB'e 4-5 ardışık istek (giriş, VKN, taslak, arama, SMS) bazen 10+ sn
+    // sürüyor ve bu sırada ekranda HİÇBİR ŞEY olmuyordu — pencere ancak SMS gittikten
+    // sonra açılıyordu. Batuhan "çok geç geliyor" dedi; bu sessiz bekleme aynı zamanda
+    // tekrar tıklamaya (bkz. mükerrer fatura notu) davetiye çıkarıyordu. Artık pencere
+    // tıklar tıklamaz açılıyor, hangi adımda olunduğu ve geçen süre gösteriliyor.
+    let earsivIptalIstendi = false;
+    let earsivSayacZamanlayici = null;
+    function earsivBeklemeGoster(metin) {
+      const durum = document.getElementById('earsivSmsDurum');
+      const baslangic = Date.now();
+      clearInterval(earsivSayacZamanlayici);
+      const yaz = () => { durum.textContent = `⏳ ${metin} (${Math.round((Date.now() - baslangic) / 1000)} sn)`; };
+      yaz();
+      earsivSayacZamanlayici = setInterval(yaz, 1000);
+      document.getElementById('earsivSmsKod').disabled = true;
+      document.getElementById('earsivSmsOnaylaBtn').disabled = true;
+      document.body.classList.add('earsiv-sms-acik');
+    }
+    function earsivBeklemeBitir(metin) {
+      clearInterval(earsivSayacZamanlayici);
+      document.getElementById('earsivSmsDurum').textContent = metin || '';
+    }
+
     async function earsivFaturaKesGerceklestir(tablo, id) {
       const kayit = yerelOku(tablo).find(x => x.id === id);
       if (!kayit) return;
+      // İkinci savunma hattı: bu fonksiyon önizlemedeki "Devam et" callback'inden de
+      // çağrılıyor (faturaOnizlemeVeri.devamEt), o closure imzalamadan ÖNCE üretilmiş
+      // olabilir. Aşağıdaki kayitUpsert durumu koşulsuz 'taslak_olusturuldu' yaptığı
+      // için, imzalı bir kayıt buraya girerse GİB'de kesilmiş fatura uygulamada
+      // "Yarım kaldı" görünmeye başlıyordu (2026-09-09'da gerçekten oldu).
+      if (kayit.earsiv_durum === 'imzalandi') { earsivListeyiYenile(tablo); return; }
+      // Önizlemedeki "Devam et" callback'i de buraya düşüyor; kilit burada da şart.
+      if (earsivMesgulMu()) return;
+      earsivIslemSuruyor = true;
       const firma = yerelOku('firmalar').find(x => x.id === kayit.firma_id);
       const ayar = EARSIV_TABLO_AYARLARI[tablo];
       const kalemler = yerelOku(ayar.kalemTablo).filter(k => k[ayar.kalemFk] === kayit.id && !k.deleted);
       const lokasyon = yerelOku('lokasyonlar').find(l => l.id === kayit.lokasyon_id);
       const formId = kayit.id;
+      earsivIptalIstendi = false;
+      document.getElementById('earsivSmsKod').value = '';
+      document.getElementById('earsivSmsMesaj').textContent = '';
+      document.getElementById('earsivSmsFaturaBilgi').textContent = '';
+      earsivBeklemeGoster('GİB\'e bağlanılıyor, fatura taslağı hazırlanıyor…');
 
       try {
         let mevcutUuid, mevcutTarih;
@@ -2055,60 +2136,98 @@
         });
         // uuid/tarih HER durumda kaydedilir (bulunamasa bile) — yoksa "Devam et"
         // aynı taslağı değil, her seferinde YENİ bir taslak oluşturur.
-        kayitUpsert(tablo, {
-          ...kayit, earsiv_durum: 'taslak_olusturuldu', earsiv_uuid: sonuc.uuid,
+        earsivDurumYaz(tablo, formId, {
+          earsiv_durum: 'taslak_olusturuldu', earsiv_uuid: sonuc.uuid,
           earsiv_tarih: sonuc.tarih, earsiv_ortam: sonuc.ortam, earsiv_hata: null,
         });
+        if (earsivIptalIstendi) {
+          // Taslak oluşmuş olabilir; durum yukarıda kaydedildi, "Devam et" aynı taslağı kullanır.
+          try { await window.earsiv.iptalEt({ formId }); } catch {}
+          earsivListeyiYenile(tablo);
+          return;
+        }
         if (sonuc.bulunamadi) {
+          document.body.classList.remove('earsiv-sms-acik');
           alert('Taslak GİB\'e gönderildi ama listede henüz görünmüyor. Birkaç dakika sonra "Devam et" ile tekrar dene (aynı taslağı arayacak, yenisini oluşturmayacak).');
           earsivListeyiYenile(tablo);
           return;
         }
 
+        document.getElementById('earsivSmsFaturaBilgi').textContent =
+          sonuc.belgeNumarasi ? `Bulunan fatura: ${sonuc.belgeNumarasi} — ${sonuc.aliciUnvanAdSoyad || ''}` : '';
+        earsivBeklemeGoster('SMS gönderiliyor…');
         await window.earsiv.smsGonder({ formId });
-        const guncel = yerelOku(tablo).find(x => x.id === formId);
-        kayitUpsert(tablo, { ...guncel, earsiv_durum: 'sms_gonderildi' });
+        earsivDurumYaz(tablo, formId, { earsiv_durum: 'sms_gonderildi' });
+        if (earsivIptalIstendi) {
+          try { await window.earsiv.iptalEt({ formId }); } catch {}
+          earsivListeyiYenile(tablo);
+          return;
+        }
 
         aktifFaturaFormId = formId;
         aktifFaturaTablo = tablo;
-        document.getElementById('earsivSmsKod').value = '';
-        document.getElementById('earsivSmsMesaj').textContent = '';
+        earsivBeklemeBitir('✅ SMS gönderildi, kodu gir.');
+        const kodInput = document.getElementById('earsivSmsKod');
+        kodInput.disabled = false;
+        document.getElementById('earsivSmsOnaylaBtn').disabled = false;
+        kodInput.focus();
         // Taslak artık GİB'de kendi ürettiği ID ile değil, VKN + tarih eşleşmesiyle
         // bulunuyor (bkz. earsiv/client.js notu) — imzalamadan önce Batuhan'ın doğru
         // faturayı imzaladığını gözle kontrol edebilmesi için belge no + alıcı adı gösterilir.
-        document.getElementById('earsivSmsFaturaBilgi').textContent =
-          sonuc.belgeNumarasi ? `Bulunan fatura: ${sonuc.belgeNumarasi} — ${sonuc.aliciUnvanAdSoyad || ''}` : '';
-        document.body.classList.add('earsiv-sms-acik');
         earsivListeyiYenile(tablo);
       } catch (e) {
-        const guncel = yerelOku(tablo).find(x => x.id === formId) || kayit;
-        kayitUpsert(tablo, { ...guncel, earsiv_durum: 'hata', earsiv_hata: String(e.message || e) });
+        earsivBeklemeBitir();
+        document.body.classList.remove('earsiv-sms-acik');
+        if (earsivIptalIstendi) { earsivListeyiYenile(tablo); return; }
+        earsivDurumYaz(tablo, formId, { earsiv_durum: 'hata', earsiv_hata: String(e.message || e) });
         alert('Fatura kesme başlatılamadı: ' + (e.message || e));
         earsivListeyiYenile(tablo);
+      } finally {
+        earsivIslemSuruyor = false;
       }
     }
 
     async function earsivSmsKapat() {
       document.body.classList.remove('earsiv-sms-acik');
+      earsivBeklemeBitir();
+      if (earsivIslemSuruyor) earsivIptalIstendi = true;
       if (aktifFaturaFormId) {
         try { await window.earsiv.iptalEt({ formId: aktifFaturaFormId }); } catch {}
       }
+      aktifFaturaFormId = null;
     }
 
+    let earsivOnaySuruyor = false;
     async function earsivSmsOnayla() {
       const kod = document.getElementById('earsivSmsKod').value.trim();
       const mesaj = document.getElementById('earsivSmsMesaj');
       if (!kod) { mesaj.textContent = 'Kod gir.'; return; }
       if (!confirm('Bu işlem sonrası fatura GİB\'e resmi olarak gönderilecek ve GERİ ALINAMAZ. Onaylıyor musun?')) return;
+      // 2026-09-17: Onaya iki kez basılınca ilk çağrı aktifFaturaFormId'yi null yapıyor,
+      // ikincisi de bulamadığı kaydı `{...undefined, earsiv_durum: ...}` diye id'siz
+      // yazıp senkron kuyruğunu zehirliyordu (her senkron "id null" ile patlıyor →
+      // 🔴 Çevrimdışı). Form/tabloyu BAŞTA yerel değişkene alıyoruz.
+      const formId = aktifFaturaFormId;
+      const tablo = aktifFaturaTablo;
+      if (!formId || earsivOnaySuruyor) return;
+      earsivOnaySuruyor = true;
+      mesaj.textContent = '';
+      earsivBeklemeGoster('Kod doğrulanıyor, fatura imzalanıyor…');
       try {
-        const sonuc = await window.earsiv.smsDogrula({ formId: aktifFaturaFormId, kod });
-        const kayit = yerelOku(aktifFaturaTablo).find(x => x.id === aktifFaturaFormId);
-        kayitUpsert(aktifFaturaTablo, { ...kayit, earsiv_durum: 'imzalandi', earsiv_indirme_url: sonuc.indirmeUrl, earsiv_hata: null });
+        const sonuc = await window.earsiv.smsDogrula({ formId, kod });
+        earsivBeklemeBitir();
+        const kayit = yerelOku(tablo).find(x => x.id === formId);
+        if (kayit) kayitUpsert(tablo, { ...kayit, earsiv_durum: 'imzalandi', earsiv_indirme_url: sonuc.indirmeUrl, earsiv_hata: null });
         document.body.classList.remove('earsiv-sms-acik');
-        earsivListeyiYenile(aktifFaturaTablo);
-        aktifFaturaFormId = null;
+        earsivListeyiYenile(tablo);
+        if (aktifFaturaFormId === formId) aktifFaturaFormId = null;
       } catch (e) {
+        earsivBeklemeBitir();
         mesaj.textContent = 'Kod doğrulanamadı: ' + (e.message || e) + ' Tekrar dene.';
+      } finally {
+        document.getElementById('earsivSmsKod').disabled = false;
+        document.getElementById('earsivSmsOnaylaBtn').disabled = false;
+        earsivOnaySuruyor = false;
       }
     }
 

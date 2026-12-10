@@ -22,6 +22,11 @@ function createWindow() {
       contextIsolation: true,
     },
   });
+  // Renderer'daki console.error/warn'ları da main.log'a yaz — senkron hataları
+  // (🔴 Çevrimdışı) ekranda sebepsiz görünüyor, sebebi ancak böyle görülebiliyor.
+  win.webContents.on('console-message', (_e, level, message) => {
+    if (level >= 2) log.warn('[renderer] ' + message);
+  });
   win.loadFile('index.html');
   win.once('ready-to-show', () => win.show());
 }
